@@ -1,0 +1,205 @@
+name: RCCL coco PR (fork)
+
+# Runs coco on a pull request from a fork, after a maintainer with write access
+# adds the label rccl:approved-for-ci. Guide: projects/rccl/docs/dev/coco-fork-pr-approval.md
+#
+# This runs on pull_request_target, so it runs from the base branch and a fork
+# cannot edit it. It must never check out or run fork code on its own runner:
+# the only fork data it reads are the PR number and the head sha. Both go in
+# through `env:`, never into a `run:` line. coco itself builds the fork's
+# commit on the cluster, and that is what the label approves.
+#
+# It posts the check "RCCL coco (label-approved)" on the sha that was authorized,
+# then re-runs the failed jobs of the fork's own rccl-coco-pr.yml run. Its
+# "RCCL PR gate" job reads that check. No secret goes to the cluster jobs.
+on:
+  pull_request_target:
+    branches: [develop, main, rccl-develop, rccl_develop, rocprofiler-compute-develop]
+    # synchronize removes the label, so a pushed commit is never approved by an older label.
+    types: [labeled, synchronize]
+
+permissions: {}
+
+# One run per PR, commit and label, so a run for another label cannot replace
+# the approval run. These values come from the event payload and are not shell input.
+concurrency:
+  group: rccl-coco-pr-fork-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.event.label.name }}
+  cancel-in-progress: false
+
+jobs:
+  # Fork pull requests only. The label event must be the approval label.
+  authorize:
+    name: Authorize
+    if: >-
+      github.event.action == 'labeled'
+      && github.event.pull_request.head.repo.fork == true
+      && github.event.label.name == 'rccl:approved-for-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.authorize.outputs.sha }}
+      number: ${{ steps.authorize.outputs.number }}
+    steps:
+      # The base branch, never the PR head.
+      - name: Checkout the base branch scripts
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check who added the label
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SENDER: ${{ github.event.sender.login }}
+          FREEZE: ${{ vars.RCCL_PR_FREEZE }}
+        run: python3 .github/scripts/rccl_coco_fork_gate.py authorize
+
+  # Same legs and coco parameters as the gate in rccl-coco-pr.yml. A fork run has
+  # no App id, so the resolve action skips the harness clone.
+  setup:
+    name: Setup
+    needs: authorize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      coco_ref: ${{ steps.resolve.outputs.coco_ref }}
+      coco_args: ${{ steps.resolve.outputs.coco_args }}
+      trigger_kind: ${{ steps.resolve.outputs.trigger_kind }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      pr_sha: ${{ steps.resolve.outputs.pr_sha }}
+      pr_repo: ${{ steps.resolve.outputs.pr_repo }}
+      clusters: ${{ steps.clusters.outputs.matrix }}
+    steps:
+      - name: Checkout the base branch scripts
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: |
+            .github/actions/rccl-checkout-coco-harness
+            .github/actions/rccl-resolve-coco-run
+            .github/scripts
+          persist-credentials: false
+
+      - name: Cluster list
+        id: clusters
+        run: python3 .github/scripts/rccl_coco_matrix.py pr-clusters
+
+      - name: Resolve coco run parameters
+        id: resolve
+        uses: ./.github/actions/rccl-resolve-coco-run
+        with:
+          coco_ref: permanent
+          pr_number: ${{ needs.authorize.outputs.number }}
+          pr_sha: ${{ needs.authorize.outputs.sha }}
+          pr_repo: ${{ github.repository }}
+          require_baseline_sha: 'false'
+
+  # No `secrets:` and no `secrets: inherit`: the run gets none.
+  run:
+    name: ${{ matrix.name }}
+    needs: [authorize, setup]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.clusters) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rccl-coco-run.yml
+    with:
+      mode: pr
+      build_job: ${{ matrix.prefix }}-rccl-pr-build
+      job: ${{ matrix.prefix }}-rccl-pr-smoke
+      runs_on: ${{ matrix.runner }}
+      pr_number: ${{ needs.setup.outputs.pr_number }}
+      pr_sha: ${{ needs.setup.outputs.pr_sha }}
+      pr_repo: ${{ needs.setup.outputs.pr_repo }}
+      software: rccl
+      trigger_kind: ${{ needs.setup.outputs.trigger_kind }}
+      coco_ref: ${{ needs.setup.outputs.coco_ref }}
+      coco_args: ${{ needs.setup.outputs.coco_args }}
+      timeout_minutes: 100
+      concurrency_group: rccl-coco-pr-${{ needs.authorize.outputs.number }}-${{ matrix.prefix }}
+
+  # Posted on the authorized sha, not on a later one.
+  report:
+    name: Post the approval check
+    needs: [authorize, setup, run]
+    if: ${{ always() && needs.authorize.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Checkout the base branch scripts
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Post the check run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.authorize.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          SETUP_RESULT: ${{ needs.setup.result }}
+          RUN_RESULT: ${{ needs.run.result }}
+        run: python3 .github/scripts/rccl_coco_fork_gate.py report
+
+  # The fork's own gate job read the check as missing, if it ran before this one.
+  rerun:
+    name: Re-run the fork gate
+    needs: [authorize, report]
+    if: ${{ always() && needs.report.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout the base branch scripts
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.authorize.outputs.sha }}
+        run: python3 .github/scripts/rccl_coco_fork_gate.py rerun
+
+  # A new commit on a labeled fork PR needs a new approval.
+  unlabel:
+    name: Remove the label
+    if: >-
+      github.event.action == 'synchronize'
+      && github.event.pull_request.head.repo.fork == true
+      && contains(github.event.pull_request.labels.*.name, 'rccl:approved-for-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout the base branch scripts
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/rccl_coco_fork_gate.py unlabel

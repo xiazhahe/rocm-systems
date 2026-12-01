@@ -1572,19 +1572,27 @@ hsa_status_t GpuAgent::DmaPreferredEngine(core::Agent& dst_agent, core::Agent& s
     return HSA_STATUS_SUCCESS;
   }
 
-  // From the collected data, gfx94x performance is better only for first 3 SDMA engines
-  bool isGfx94x = (supported_isas()[0]->GetMajorVersion() == 9 &&
-                  (supported_isas()[0]->GetMinorVersion() == 4 || supported_isas()[0]->GetMinorVersion() == 5));
+  // gfx94x and gfx95x prefer a fixed host<->device blit; later generations do not.
+  const uint32_t isa_major = supported_isas()[0]->GetMajorVersion();
+  const uint32_t isa_minor = supported_isas()[0]->GetMinorVersion();
+  const bool isGfx94x = (isa_major == 9 && isa_minor == 4);
+  const bool isGfx95x = (isa_major == 9 && isa_minor == 5);
 
-  if (isGfx94x &&
+  // Sharing the D2H blit needs a second host-facing engine to keep the two
+  // directions apart otherwise.
+  const bool can_share_d2h_blit = isGfx94x && num_h2d_d2h_engines_ > 1;
+
+  if ((isGfx94x || isGfx95x) &&
       ((src_agent.device_type() == core::Agent::kAmdCpuDevice &&
         dst_agent.device_type() == core::Agent::kAmdGpuDevice) ||
         (src_agent.device_type() == core::Agent::kAmdGpuDevice &&
         dst_agent.device_type() == core::Agent::kAmdCpuDevice))) {
 
     if (src_agent.device_type() == core::Agent::kAmdCpuDevice) {
-      // Host to Device: Use SDMA engine 0 if available
-      *recommended_ids_mask = HSA_AMD_SDMA_ENGINE_0;
+      // Host to Device: these ids select a blit, ENGINE_0 the H2D blit and
+      // ENGINE_1 the D2H blit. gfx94x shares the D2H blit for both directions;
+      // gfx95x loses bidirectional bandwidth to that sharing and keeps its own.
+      *recommended_ids_mask = can_share_d2h_blit ? HSA_AMD_SDMA_ENGINE_1 : HSA_AMD_SDMA_ENGINE_0;
     } else {
       // Device to Host: Use SDMA engines 1 and 2 if available
       *recommended_ids_mask = HSA_AMD_SDMA_ENGINE_1;

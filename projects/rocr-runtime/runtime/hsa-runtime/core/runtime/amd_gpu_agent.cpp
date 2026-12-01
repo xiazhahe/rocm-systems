@@ -122,6 +122,7 @@ GpuAgent::GpuAgent(HSAuint32 node, const HsaNodeProperties& node_props, bool xna
       scratch_cache_(
           [this](void* base, size_t size, bool large) { ReleaseScratch(base, size, large); }),
       trap_handler_tma_region_(NULL),
+      retired_tma_region_(NULL),
       rec_sdma_eng_override_(false),
       sdma_native_(node_props.NativeSDMASupported),
       pcs_hosttrap_data_(),
@@ -1276,6 +1277,18 @@ void GpuAgent::ReleaseResources() {
 
     if (trap_code_buf_ != NULL)
       system_deallocator()(trap_code_buf_);
+
+    // The PC sampling TMA regions outlive every session, since each rebind
+    // retires its predecessor rather than freeing it.  Nothing else releases
+    // them, and the queues above are gone by now, so no wave can still trap.
+    if (retired_tma_region_ != NULL) {
+      finegrain_deallocator()(retired_tma_region_);
+      retired_tma_region_ = NULL;
+    }
+    if (trap_handler_tma_region_ != NULL) {
+      finegrain_deallocator()(trap_handler_tma_region_);
+      trap_handler_tma_region_ = NULL;
+    }
   }
 }
 
@@ -3721,10 +3734,28 @@ hsa_status_t GpuAgent::UpdateTrapHandlerWithPCS(pcs_sampling_data_t* pcs_hosttra
   void* tma_addr = nullptr;
   uint64_t tma_size = 0;
 
-  assert(core::Runtime::runtime_singleton_->KfdVersion().supports_exception_debugging);
+  // BindTrapHandler assembles "TrapHandlerKfdExceptions" only on this branch;
+  // on the other one it assembles "TrapHandler" and pairs it with
+  // doorbell_queue_map_.  Refusing here is what keeps the skip below from
+  // binding that blob to a pcs_tma2_t.  An assert cannot: NDEBUG removes it.
+  if (!core::Runtime::runtime_singleton_->KfdVersion().supports_exception_debugging)
+    return HSA_STATUS_ERROR;
 
-  AssembleShader("TrapHandlerKfdExceptions", AssembleTarget::ISA, trap_code_buf_,
-                 trap_code_buf_size_);
+  // The gate above pins this to the one variant BindTrapHandler already
+  // assembled, so reassembling would only allocate a second identical buffer
+  // and drop the first: AssembleShader overwrites the handle, and only
+  // ReleaseResources frees it.  The device is executing out of the live buffer,
+  // so freeing the old one here instead is not an option.
+  if (trap_code_buf_ == nullptr)
+    AssembleShader("TrapHandlerKfdExceptions", AssembleTarget::ISA, trap_code_buf_,
+                   trap_code_buf_size_);
+
+  // The region the node is bound to right now.  The trap handler may read it on
+  // any wave at any point in this function, so it stays mapped and stays bound
+  // until the driver has accepted a replacement.  The new region is built
+  // alongside it and swapped in only once nothing can still fail.
+  void* old_tma_region = trap_handler_tma_region_;
+  void* new_tma_region = nullptr;
 
   /* pcs_hosttrap_buffers and pcs_stochastic_buffers are NULL until PC sampling is enabled */
   if (pcs_hosttrap_buffers || pcs_stochastic_buffers) {
@@ -3741,36 +3772,47 @@ hsa_status_t GpuAgent::UpdateTrapHandlerWithPCS(pcs_sampling_data_t* pcs_hosttra
     tma_region_host->stochastic_trap_buffers = pcs_stochastic_buffers;
     tma_region_host->per_xcc_size = per_xcc_size;
 
-    if (!trap_handler_tma_region_) {
-      trap_handler_tma_region_ = (uint64_t*)finegrain_allocator()(sizeof(pcs_tma2_t), 0);
-      if (trap_handler_tma_region_ == nullptr) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    new_tma_region = finegrain_allocator()(sizeof(pcs_tma2_t), 0);
+    if (new_tma_region == nullptr) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
 
-      // NearestCpuAgent owns pool returned system_allocator()
-      auto cpuAgent = GetNearestCpuAgent()->public_handle();
+    // NearestCpuAgent owns pool returned system_allocator()
+    auto cpuAgent = GetNearestCpuAgent()->public_handle();
 
-      [[maybe_unused]] hsa_status_t allow_ret =
-          AMD::hsa_amd_agents_allow_access(1, &cpuAgent, NULL, trap_handler_tma_region_);
-      assert(allow_ret == HSA_STATUS_SUCCESS);
-    }
+    [[maybe_unused]] hsa_status_t allow_ret =
+        AMD::hsa_amd_agents_allow_access(1, &cpuAgent, NULL, new_tma_region);
+    assert(allow_ret == HSA_STATUS_SUCCESS);
 
     /* On non-large BAR systems, we may not be able to access device memory, so do a DmaCopy */
-    if (DmaCopy(trap_handler_tma_region_, tma_region_host, sizeof(pcs_tma2_t)) !=
-        HSA_STATUS_SUCCESS) {
-      finegrain_deallocator()(trap_handler_tma_region_);
-      trap_handler_tma_region_ = nullptr;
+    if (DmaCopy(new_tma_region, tma_region_host, sizeof(pcs_tma2_t)) != HSA_STATUS_SUCCESS) {
+      finegrain_deallocator()(new_tma_region);
       return HSA_STATUS_ERROR;
     }
 
     tma_size = sizeof(pcs_tma2_t);
-    tma_addr = trap_handler_tma_region_;
-  } else if (trap_handler_tma_region_) {
-    finegrain_deallocator()(trap_handler_tma_region_);
-    trap_handler_tma_region_ = NULL;
+    tma_addr = new_tma_region;
   }
 
   // Bind the trap handler to this node.
-  return driver().SetTrapHandler(node_id(), trap_code_buf_, trap_code_buf_size_, tma_addr,
-                                 tma_size);
+  hsa_status_t status =
+      driver().SetTrapHandler(node_id(), trap_code_buf_, trap_code_buf_size_, tma_addr, tma_size);
+  if (status != HSA_STATUS_SUCCESS) {
+    // The node still points at the region it did on entry, so release only the
+    // replacement.  Freeing the bound region here would leave the trap handler
+    // writing samples into memory the pool has handed back out.
+    if (new_tma_region) finegrain_deallocator()(new_tma_region);
+    return status;
+  }
+
+  // The driver has taken the new binding, so no wave trapping from here on can
+  // reach the displaced region.  A wave that trapped before the rebind still
+  // holds it in ttmp[14:15], and KFD neither preempts nor drains to publish a
+  // TMA, so the displaced region is retired rather than freed and released one
+  // rebind later.  See retired_tma_region_ for why a free here is not benign.
+  if (retired_tma_region_) finegrain_deallocator()(retired_tma_region_);
+  retired_tma_region_ = old_tma_region;
+  trap_handler_tma_region_ = new_tma_region;
+
+  return HSA_STATUS_SUCCESS;
 }
 
 void GpuAgent::WarnIfNoSecondLevelTrapHandler() {
@@ -4683,7 +4725,13 @@ hsa_status_t GpuAgent::PcSamplingDestroy(pcs::PcsRuntime::PcSamplingSession& ses
 
   hsa_status_t tma_status = UpdateTrapHandlerWithPCS(hosttrap_buffers, stochastic_buffers, per_xcc_size);
   if (tma_status != HSA_STATUS_SUCCESS) {
-    debug_print("Warning: UpdateTrapHandlerWithPCS failed in PcSamplingDestroy (status=%d)\n", tma_status);
+    // Not a debug_print: this decides below whether the sample buffers can be
+    // released, so a release build has to be able to explain the leak.
+    log_warning_n(0,
+                  "Unbinding the PC sampling trap memory area failed on GPU node %u "
+                  "(status=%d). The sample buffers for this session are retained, because "
+                  "the trap handler can still reach them.\n",
+                  node_id(), tma_status);
   }
 
   // Destroy per-XCC signals, PM4 resources, and free xcc_data array
@@ -4711,8 +4759,15 @@ hsa_status_t GpuAgent::PcSamplingDestroy(pcs::PcsRuntime::PcSamplingSession& ses
     pcs_data->xcc_data = nullptr;
   }
 
+  // A failed rebind leaves the live TMA still naming these buffers, so the pool
+  // must not hand them out again - leak them; the warning above names the cause.
+  // Clear the pointer either way: PcSamplingCreateFromId's freeResources guard
+  // would otherwise free this stale pointer on an early failure, and the
+  // "preserve if still active" expressions at the top of this function read a
+  // non-null device_data_base as a live session.
   if (pcs_data->device_data_base) {
-    finegrain_deallocator()(pcs_data->device_data_base);
+    if (tma_status == HSA_STATUS_SUCCESS)
+      finegrain_deallocator()(pcs_data->device_data_base);
     pcs_data->device_data_base = nullptr;
   }
 

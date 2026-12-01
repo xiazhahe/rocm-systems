@@ -997,6 +997,16 @@ class GpuAgent : public GpuAgentInt {
 
   void* trap_handler_tma_region_;
 
+  /// @brief The TMA region displaced by the previous successful rebind.  KFD
+  /// publishes a new second-level TMA by writing the CWSR page, with no
+  /// preemption and no drain, and the first-level handler latches that pointer
+  /// into ttmp[14:15] on trap entry.  A wave that trapped before the write
+  /// therefore still holds the displaced pointer, and this allocator returns a
+  /// 32-byte fragment rather than unmapping, so a stale read would silently
+  /// hand the handler recycled bytes.  Releasing one rebind late puts a full
+  /// host-side create/destroy between the unbind and the free.
+  void* retired_tma_region_;
+
   /* PC Sampling fields - begin */
   /* 2nd level Trap handler code is based on the offsets within this structure.
    * Buffers start at offset 0x40, so the header must be exactly 64 bytes. */

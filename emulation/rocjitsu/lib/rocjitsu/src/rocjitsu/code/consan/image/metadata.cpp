@@ -104,14 +104,16 @@ bool parse(std::span<const uint8_t> image, const KernelDescriptorInfo &kernel,
   const std::optional<uint32_t> alignment = entry.integer_field(".kernarg_segment_align");
   const std::optional<uint32_t> sgprs = entry.integer_field(".sgpr_count");
   const std::optional<uint32_t> vgprs = entry.integer_field(".vgpr_count");
+  const bool native = policy == MetadataPolicy::Native;
   const uint32_t allocated_vgpr_units = 1 + (kernel.descriptor.compute_pgm_rsrc1 & 63);
+  // Native metadata reports registers used, which can be zero even when the
+  // descriptor encodes a minimum allocation.
   const bool valid_vgprs =
-      vgprs && *vgprs != 0 &&
-      (policy == MetadataPolicy::Native ? *vgprs <= allocated_vgpr_units * granule
-                                        : (*vgprs + granule - 1) / granule == allocated_vgpr_units);
+      vgprs && (native ? *vgprs <= allocated_vgpr_units * granule
+                       : *vgprs != 0 && (*vgprs + granule - 1) / granule == allocated_vgpr_units);
   const bool is_cdna =
       target->arch == rocjitsu::IsaFamily::Cdna3 || target->arch == rocjitsu::IsaFamily::Cdna4;
-  if (is_cdna && policy == MetadataPolicy::Native) {
+  if (is_cdna && native) {
     // Compiler metadata includes special SGPRs in the total allocation.
     const uint32_t allocated_sgprs =
         (RJ_AMDHSA_BITS_GET(kernel.descriptor.compute_pgm_rsrc1,
@@ -121,7 +123,7 @@ bool parse(std::span<const uint8_t> image, const KernelDescriptorInfo &kernel,
     if (!sgprs || *sgprs > allocated_sgprs)
       return false;
   }
-  if (is_cdna && policy == MetadataPolicy::Selected) {
+  if (is_cdna && !native) {
     const uint32_t accumulator_base =
         (RJ_AMDHSA_BITS_GET(kernel.descriptor.compute_pgm_rsrc3,
                             rocjitsu::amdhsa::COMPUTE_PGM_RSRC3_GFX90A_ACCUM_OFFSET) +
@@ -134,8 +136,8 @@ bool parse(std::span<const uint8_t> image, const KernelDescriptorInfo &kernel,
   if (!entry.text_field_is(".name", kernel.kernel_name) ||
       !entry.text_field_is(".symbol", kernel.kernel_name + ".kd") || !kernarg ||
       *kernarg != kernel.descriptor.kernarg_size || !alignment ||
-      !std::has_single_bit(*alignment) || (policy == MetadataPolicy::Selected && *alignment < 8) ||
-      !sgprs || *sgprs == 0 || *sgprs > 106 || !valid_vgprs ||
+      !std::has_single_bit(*alignment) || (!native && *alignment < 8) || !sgprs ||
+      (!native && *sgprs == 0) || *sgprs > 106 || !valid_vgprs ||
       entry.integer_field(".wavefront_size") != wave_size || !supports_wave(*target, wave_size) ||
       entry.integer_field(".group_segment_fixed_size") !=
           kernel.descriptor.group_segment_fixed_size ||

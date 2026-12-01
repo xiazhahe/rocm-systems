@@ -137,6 +137,8 @@ public:
     const bool observes_tensor_dma_memory_access = p->observes_tensor_dma_memory_access();
     const bool observes_tensor_dma_issue = p->observes_tensor_dma_issue();
     const bool observes_lds_barrier_arrival = p->observes_lds_barrier_arrival();
+    auto *hazards = dynamic_cast<AmdgpuRegisterHazardObserver *>(p.get());
+    observes_register_hazards_ |= hazards != nullptr;
     serialize_hot_hooks_ |= p->requires_serial_hot_hooks();
     observes_before_execute_instruction_ |= observes_before_execute_instruction;
     observes_after_execute_instruction_ |= observes_after_execute_instruction;
@@ -160,7 +162,7 @@ public:
         observes_async_instruction_issued, observes_memory_instruction_routing, observes_vgpr_reads,
         observes_vgpr_writes, observes_sgpr_reads, observes_scalar_register_writes,
         observes_memory_routing, observes_tensor_dma_memory_access, observes_tensor_dma_issue,
-        observes_lds_direct_reads, observes_lds_barrier_arrival, std::move(p)});
+        observes_lds_direct_reads, observes_lds_barrier_arrival, hazards, std::move(p)});
     return true;
   }
 
@@ -656,6 +658,33 @@ public:
     });
   }
 
+  bool observes_register_hazards() const { return observes_register_hazards_; }
+
+  bool observes_register_hazards(const amdgpu::Wavefront &wf) const {
+    if (!observes_register_hazards_) {
+      return false;
+    }
+    const bool cached = has_hot_hook_subscription_cache(&wf);
+    for (size_t index = 0; index != plugins_.size(); ++index) {
+      if (plugins_[index].hazards && plugin_observes_hot_hooks(index, &wf, cached)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void onAmdgpuRegisterHazard(const amdgpu::RegisterHazardObservation &finding,
+                              const amdgpu::Wavefront &wf) {
+    dispatch_wave_hot_hook(&wf, [&](bool cached) {
+      for (size_t index = 0; index != plugins_.size(); ++index) {
+        auto *observer = plugins_[index].hazards;
+        if (observer && plugin_observes_hot_hooks(index, &wf, cached)) {
+          observer->onAmdgpuRegisterHazard(finding, wf);
+        }
+      }
+    });
+  }
+
   void onAmdgpuTrapEntered(amdgpu::Wavefront &wf) {
     dispatch_with_plugin_lock([&]() {
       for (auto &entry : plugins_) {
@@ -847,6 +876,7 @@ private:
   bool observes_after_execute_instruction_ = false;
   bool observes_async_instruction_issued_ = false;
   bool observes_memory_instruction_routing_ = false;
+  bool observes_register_hazards_ = false;
   bool observes_vgpr_reads_ = false;
   bool observes_vgpr_writes_ = false;
   bool observes_memory_routing_ = false;
@@ -947,6 +977,7 @@ private:
     bool observes_tensor_dma_issue = false;
     bool observes_lds_direct_reads = false;
     bool observes_lds_barrier_arrival = false;
+    AmdgpuRegisterHazardObserver *hazards;
     OwnedPlugin plugin;
   };
 

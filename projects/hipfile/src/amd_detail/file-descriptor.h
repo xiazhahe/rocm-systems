@@ -36,6 +36,11 @@ public:
 private:
     FileDescriptor(int fd, bool managed);
 
+    /// @brief Close the file descriptor if it's managed, and leave this
+    ///        instance empty (fd=-1) and unmanaged
+    /// @note A failure to close is logged, not thrown
+    void reset() noexcept;
+
     bool m_managed;
     int  m_fd;
 };

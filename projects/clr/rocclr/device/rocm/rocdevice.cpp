@@ -1848,6 +1848,22 @@ bool Device::populateOCLDeviceConstants() {
     LogInfo("Can not get image support info from ISA meta");
   }
 
+  // The batch copy descriptor layout is versioned, and this build emits
+  // HSA_AMD_MEMORY_COPY_OP_VERSION. A ROCr older than the minor that introduced that
+  // version rejects every such descriptor, so ask once here rather than discovering it
+  // one failed batch at a time.
+  uint16_t ext_version_minor = 0;
+  if (HSA_STATUS_SUCCESS == Hsa::system_get_info(HSA_AMD_SYSTEM_INFO_EXT_VERSION_MINOR,
+                                                 &ext_version_minor)) {
+    batch_copy_supported_ = ext_version_minor >= HSA_AMD_MEMORY_COPY_OP_VERSION_EXT_MINOR;
+    if (!batch_copy_supported_) {
+      LogPrintfInfo("Loaded ROCr reports extension minor %u; batch copy needs %u and is disabled",
+                    ext_version_minor, HSA_AMD_MEMORY_COPY_OP_VERSION_EXT_MINOR);
+    }
+  } else {
+    LogError("HSA_AMD_SYSTEM_INFO_EXT_VERSION_MINOR query failed. Batch copy will be disabled");
+  }
+
   // Generic support for HMM interfaces
   if (HSA_STATUS_SUCCESS !=
       Hsa::system_get_info(HSA_AMD_SYSTEM_INFO_SVM_SUPPORTED, &info_.hmmSupported_)) {

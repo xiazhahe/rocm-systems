@@ -363,6 +363,15 @@ bool DmaBlitManager::copyBufferBatch(const std::vector<amd::BatchCopyOp>& copyOp
     return true;
   }
 
+  // A ROCr older than the minor that introduced this build's descriptor layout rejects
+  // every descriptor, and this path has no sequential alternative. Report that cause
+  // rather than a generic submission failure.
+  if (!dev().IsBatchCopySupported()) {
+    LogPrintfError("DmaBlitManager::copyBufferBatch - batch copy needs ROCr extension minor %u",
+                   HSA_AMD_MEMORY_COPY_OP_VERSION_EXT_MINOR);
+    return false;
+  }
+
   // Memory objects are already validated in HIP API layer
   // All operations here are inter-device; use the unified batch copy path
   if (!submitCopyBatch(copyOps)) {
@@ -2314,7 +2323,10 @@ bool KernelBlitManager::CopyBufferRectBatch(
     }
   }
 
-  if (!dma_copy_ops.empty() && !DmaBlitManager::CopyBufferRectBatch(dma_copy_ops)) {
+  // Skip the SDMA attempt when the loaded ROCr cannot accept this descriptor layout;
+  // the sequential path below handles the same operations.
+  if (!dma_copy_ops.empty() &&
+      (!dev().IsBatchCopySupported() || !DmaBlitManager::CopyBufferRectBatch(dma_copy_ops))) {
     sequential_copy_ops.insert(sequential_copy_ops.begin(), dma_copy_ops.begin(),
                                dma_copy_ops.end());
   }
@@ -3488,7 +3500,10 @@ bool KernelBlitManager::copyBufferBatch(const std::vector<amd::BatchCopyOp>& cop
   ProfilingSignal* lastBatchSignal = nullptr;
   if (!p2pCopyOps.empty()) {
     // Always pass prior wait events to maintain stream ordering for the batch.
-    if (!submitCopyBatch(p2pCopyOps, &priorWaitEvents, &batchSignals)) {
+    // A runtime that predates this descriptor layout rejects every op in the batch, so
+    // take the fallback directly instead of submitting a batch that cannot be accepted.
+    const bool batch_supported = dev().IsBatchCopySupported();
+    if (!batch_supported || !submitCopyBatch(p2pCopyOps, &priorWaitEvents, &batchSignals)) {
       // Shader copy is linear only; fail the batch if it has swap/indirect ops.
       bool hasNonLinear = false;
       for (const auto& op : p2pCopyOps) {
@@ -3498,7 +3513,9 @@ bool KernelBlitManager::copyBufferBatch(const std::vector<amd::BatchCopyOp>& cop
         }
       }
       if (hasNonLinear) {
-        LogError("KernelBlitManager::copyBufferBatch: SDMA batch with swap/indirect ops failed");
+        LogError(batch_supported
+                     ? "KernelBlitManager::copyBufferBatch: SDMA batch with swap/indirect ops failed"
+                     : "KernelBlitManager::copyBufferBatch: swap/indirect ops need a newer ROCr");
         return false;
       }
       LogWarning(

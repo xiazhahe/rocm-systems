@@ -33,6 +33,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(HSA_AMD_MEMORY_COPY_OP_VERSION_EXT_MINOR)
+#error "hsa_ext_amd.h predates HSA_AMD_MEMORY_COPY_OP_VERSION_EXT_MINOR; a newer ROCr is required"
+#endif
+
 /*! \addtogroup HSA
  *  @{
  */
@@ -845,6 +849,9 @@ class Device : public NullDevice {
   //! Returns true if PM4 emulation is enabled
   bool IsPm4Emulation() const { return pm4_emulation_; }
 
+  //! Returns true if the loaded ROCr accepts the batch copy descriptor this build emits
+  bool IsBatchCopySupported() const { return batch_copy_supported_; }
+
   //! Waits until all VirtualGPU QueuedAsyncHandlers are zero (30s timeout).
   void WaitForHsaAsyncHandlersIdle() override;
 
@@ -1001,6 +1008,7 @@ class Device : public NullDevice {
   uint32_t maxSdmaWriteMask_;
   bool isAPU_ = false;  //!< Flag to indicate the agent shares physical memory with the CPU
   bool pm4_emulation_ = false;  //!< Flag to indicate if PM4 emulation is enabled
+  bool batch_copy_supported_ = false;  //!< Loaded ROCr accepts this build's copy op layout
   uint32_t numHwPipes_;  //!< Number of hardware pipes
 
   //! SDMA engine allocator for per-stream affinity

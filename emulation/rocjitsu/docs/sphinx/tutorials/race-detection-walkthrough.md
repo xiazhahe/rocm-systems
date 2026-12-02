@@ -81,8 +81,10 @@ From `emulation/rocjitsu`, copy `configs/gfx950_mi350x.json` to
 `my_config.json` and add these top-level settings to activate the race detector:
 
 ``` json
-{ "require_all_plugins": true, "plugins": { "race": {} } }
+{ "wait_checking": "on", "require_all_plugins": true, "plugins": { "race": {} } }
 ```
+
+The race plugin requires ordinary register wait checking on every compute unit, with XCNT replay checking disabled. Set top-level `"wait_checking": "on"` or pass `--wait-checking=on`. The loader checks the effective per-CU settings, including overrides.
 
 `require_all_plugins` makes initialization fail if the race detector cannot
 load, including when its configuration is invalid. The example checks HIP

@@ -2,7 +2,7 @@
 myst:
     html_meta:
         "description": "Runtime environment variables for rocjitsu, including logging, race detection, output sinks, and path configuration."
-        "keywords": "rocjitsu, ROCm, environment variables, RJ_RACE, RJ_LOG, RJ_SINKS, configuration"
+        "keywords": "rocjitsu, ROCm, environment variables, RJ_LOG, RJ_SINKS, configuration"
 ---
 # Environment variable reference
 
@@ -17,15 +17,9 @@ command-line options that interact with these variables, see
 
 ## Execution plugins
 
-### `RJ_RACE`
+### Race detection
 
-Enables the race detection plugin.
-
-| | |
-|---|---|
-| **Default** | Disabled (unset) |
-| **Allowed values** | `1` to enable |
-| **Effect** | When set to `1`, the race detection plugin hooks memory instructions, register reads, barriers, and `s_waitcnt` to detect data races within a workgroup. Reports violations with disassembly traces. |
+Enable the race plugin in the target configuration with `"plugins": { "race": {} }` and `"wait_checking": "on"`. It reports ordinary core register hazards and checks LDS synchronization. The effective settings on every compute unit must enable ordinary wait checking and disable XCNT. [Race detector configuration](../conceptual/execution-plugins.md#race-detector)
 
 ### `RJ_LOG`
 

@@ -2,7 +2,7 @@
 myst:
     html_meta:
         "description": "Execution plugin system in rocjitsu, covering the ExecutionPlugin interface, multi-plugin dispatch, sink configuration, and built-in plugins for race detection and kernel logging."
-        "keywords": "rocjitsu, ROCm, execution plugins, race detection, kernel logging, sink system, RJ_RACE, RJ_LOG, RJ_SINKS, RJ_SINK_DIR"
+        "keywords": "rocjitsu, ROCm, execution plugins, race detection, kernel logging, sink system, RJ_LOG, RJ_SINKS, RJ_SINK_DIR"
 ---
 # Execution plugin system
 
@@ -95,7 +95,6 @@ that multiple sinks can be active at the same time. For example,
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RJ_RACE` | unset | Set to `1` to load the race detection plugin. |
 | `RJ_LOG` | unset | Set to `1` to load the kernel logging plugin. |
 | `RJ_SINKS` | `stderr` | Comma-separated list of sink types: `stderr`, `stdout`, `file`. |
 | `RJ_SINK_DIR` | *(none)* | Directory for file sinks. Required when `file` appears in `RJ_SINKS`. |
@@ -108,12 +107,9 @@ For a full reference of all rocjitsu environment variables, see
 
 ### Race detector
 
-The race detector plugin hooks memory instructions, register reads,
-barriers, and `s_waitcnt` events to detect data races within a
-workgroup. It tracks in-flight memory events through a lifecycle ---
-active, wave-complete, and retired --- and reports when a register or
-LDS byte is accessed before the operation that produced it has been
-properly synchronized.
+The race plugin reports register hazards found by the core memory-wait scoreboard. It checks LDS byte accesses and synchronization within each workgroup and attaches an instruction trace to each report.
+
+The race plugin requires ordinary register wait checking on every compute unit, with XCNT replay checking disabled. Set top-level `"wait_checking": "on"` or pass `--wait-checking=on`. The loader checks the effective per-CU settings, including overrides.
 
 The detector identifies three categories of hazard:
 
@@ -128,11 +124,19 @@ The detector identifies three categories of hazard:
 Detection operates at byte granularity: D16 (half-register) loads flag
 races only on the affected bytes, and LDS races are tracked per byte.
 
-Enable the race detector and direct output to files:
+Add the following top-level settings to a copy of the target configuration named `my_config.json`.
+
+```json
+{
+  "wait_checking": "on",
+  "require_all_plugins": true,
+  "plugins": { "race": {} },
+  "sinks": { "types": ["file"], "dir": "/tmp/output" }
+}
+```
 
 ``` bash
-RJ_RACE=1 RJ_SINKS=file RJ_SINK_DIR=/tmp/output \
-  rocjitsu --config configs/gfx950_mi350x_kmd.json -- ./my_app
+rocjitsu --config my_config.json -- ./my_app
 # Race reports are written to /tmp/output/race.log
 ```
 
@@ -154,28 +158,6 @@ The plugin name for file sinks is `logging`.
 
 ``` bash
 RJ_LOG=1 rocjitsu --config configs/gfx950_mi350x_kmd.json -- ./my_app
-```
-
-## Usage examples
-
-Interactive use with default stderr output:
-
-``` bash
-RJ_RACE=1 rocjitsu --config configs/gfx950_mi350x_kmd.json -- ./my_app
-```
-
-Save race reports to files for CI or scripted workflows:
-
-``` bash
-RJ_RACE=1 RJ_SINKS=file RJ_SINK_DIR=/tmp/output \
-  rocjitsu --config configs/gfx950_mi350x_kmd.json -- ./my_app
-```
-
-Send output to both stderr and a file simultaneously:
-
-``` bash
-RJ_RACE=1 RJ_SINKS=stderr,file RJ_SINK_DIR=/tmp/output \
-  rocjitsu --config configs/gfx950_mi350x_kmd.json -- ./my_app
 ```
 
 ## Related pages

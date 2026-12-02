@@ -1439,6 +1439,85 @@ TEST(Gfx1250ExecutionTest, VbufferB128LoadsZeroAndStoresDropPartialOobDwords) {
   EXPECT_EQ(sim.memory->read32(kAddr + 12), kInitial[3]);
 }
 
+TEST(Gfx1250ExecutionTest, VbufferCtsOobSelectDistinguishesResourceAndRecordBounds) {
+  Gfx1250Sim sim;
+  ASSERT_NO_FATAL_FAILURE(sim.initialize());
+  auto *cu = sim.cu();
+  auto *wave = cu->dispatch_wf(0, 0, kGfx1250ScalarSlots, 32);
+  ASSERT_NE(wave, nullptr);
+  wave->set_exec(1);
+  const uint32_t scalar_base = wave->sgpr_alloc().base;
+  const uint32_t vector_base = wave->vgpr_alloc().base;
+  constexpr uint64_t kAddress = 0xC000;
+  constexpr uint32_t kBytes = 64;
+  constexpr uint32_t kCanary = 0xd7;
+  // Match buffer_descriptor_modes_test.cpp: index 1, stride 16, offset 12.
+  // Resource bounds permit all four DWORDs; record bounds permit only the first.
+  for (bool record_bounds : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "record_bounds=" << record_bounds);
+    const std::array<uint32_t, 4> resource = {
+        static_cast<uint32_t>(kAddress),
+        kBytes << 25,
+        0,
+        (16u << 12) | (record_bounds ? 1u << 29 : 0u),
+    };
+    for (uint32_t i = 0; i < resource.size(); ++i) {
+      cu->write_sgpr(scalar_base + 4 + i, resource[i]);
+    }
+    for (uint32_t i = 0; i < kBytes; ++i) {
+      sim.memory->write8(kAddress + i, static_cast<uint8_t>(1u + 17u * i + 29u * 33u));
+    }
+    cu->write_vgpr(vector_base + 4, 0, 1);
+    cu->write_vgpr(vector_base + 5, 0, 0);
+    auto decoder = Decoder::create(IsaFamily::Cdna5);
+    const auto load_words =
+        cdna5::build_vbuffer(cdna5::kBufferLoadB128Vbuffer, {.soffset = cdna5::OPR_SREG_NULL,
+                                                             .vdata = 8,
+                                                             .rsrc = 4,
+                                                             .scope = 3,
+                                                             .offen = 1,
+                                                             .idxen = 1,
+                                                             .vaddr = 4,
+                                                             .ioffset = 12});
+    std::unique_ptr<Instruction> load(decode_valid(*decoder, load_words.data()));
+    ASSERT_NE(load, nullptr);
+    amdgpu::GlobalMemPipeline pipeline(&cu->l1_vector(), cu->l2());
+    ASSERT_TRUE(cu->execute_instruction(load.get(), *wave).succeeded());
+    ASSERT_EQ(pipeline.issue(load.release(), *wave), amdgpu::VmAccessOutcome::Complete);
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t expected =
+          record_bounds && i != 0 ? 0 : sim.memory->read32(kAddress + 28 + 4 * i);
+      EXPECT_EQ(cu->read_vgpr(vector_base + 8 + i, 0), expected) << "DWORD " << i;
+      cu->write_vgpr(vector_base + 8 + i, 0, 0x41000000u ^ ((22 + i) * 0x0103070bu));
+    }
+    for (uint32_t i = 0; i < kBytes; ++i) {
+      sim.memory->write8(kAddress + i, kCanary);
+    }
+    const auto store_words =
+        cdna5::build_vbuffer(cdna5::kBufferStoreB128Vbuffer, {.soffset = cdna5::OPR_SREG_NULL,
+                                                              .vdata = 8,
+                                                              .rsrc = 4,
+                                                              .scope = 3,
+                                                              .offen = 1,
+                                                              .idxen = 1,
+                                                              .vaddr = 4,
+                                                              .ioffset = 12});
+    std::unique_ptr<Instruction> store(decode_valid(*decoder, store_words.data()));
+    ASSERT_NE(store, nullptr);
+    ASSERT_TRUE(cu->execute_instruction(store.get(), *wave).succeeded());
+    ASSERT_EQ(pipeline.issue(store.release(), *wave), amdgpu::VmAccessOutcome::Complete);
+    const uint32_t stored_bytes = record_bounds ? 4 : 16;
+    for (uint32_t offset = 0; offset < kBytes; ++offset) {
+      uint32_t expected = kCanary;
+      if (offset >= 28 && offset < 28 + stored_bytes) {
+        const uint32_t word = 0x41000000u ^ ((22 + (offset - 28) / 4) * 0x0103070bu);
+        expected = (word >> (8 * ((offset - 28) % 4))) & 0xff;
+      }
+      EXPECT_EQ(sim.memory->read8(kAddress + offset), expected) << "byte " << offset;
+    }
+  }
+}
+
 TEST(Gfx1250ExecutionTest, VbufferRawBoundsDistinguishWholeAndCrossingAccesses) {
   Gfx1250Sim sim;
   ASSERT_NO_FATAL_FAILURE(sim.initialize());
@@ -5745,6 +5824,81 @@ TEST(Gfx1250ExecutionTest, Wave32ScalarVccHiWritePreservesUpperHalf) {
   EXPECT_EQ(wf->vcc(), 0xffff0000'00000000ULL);
 }
 
+TEST(Gfx1250ExecutionTest, WmmaIu8K64MatchesScalarMatrixProduct) {
+  Gfx1250Sim sim;
+  ASSERT_NO_FATAL_FAILURE(sim.initialize());
+  auto *wf = sim.dispatch_scratch_wf();
+  ASSERT_NE(wf, nullptr);
+  auto &cu = *sim.cu();
+  const uint32_t base = wf->vgpr_alloc().base;
+  auto decoder = Decoder::create(IsaFamily::Cdna5);
+  for (uint8_t signs : {0, 1, 2, 3}) {
+    const bool signed_a = signs & 1;
+    const bool signed_b = signs & 2;
+    const auto a = [signed_a](uint32_t row, uint32_t k) {
+      if (row == 0)
+        return 1;
+      if (row == 1 && signed_a)
+        return -1;
+      return static_cast<int32_t>((5 * row + 7 * k + k / 8) % 17) - (signed_a ? 8 : -1);
+    };
+    const auto b = [signed_b](uint32_t k, uint32_t col) {
+      if (col == 0)
+        return 1;
+      if (col == 1 && signed_b)
+        return -1;
+      return static_cast<int32_t>((3 * k + 11 * col + k / 4) % 19) - (signed_b ? 9 : -1);
+    };
+    const auto c = [signed_a, signed_b](uint32_t row, uint32_t col) {
+      if (row == 0 && col == 0)
+        return INT32_MAX - 4;
+      if ((row == 1 && col == 0 && signed_a) || (row == 0 && col == 1 && signed_b))
+        return INT32_MIN + 4;
+      return static_cast<int32_t>(17 * row + col) - 127;
+    };
+
+    // AMD's 16x64 fragment interleaves K in eight-element blocks.
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+      const uint32_t coord = lane % 16;
+      for (uint32_t reg = 0; reg < 8; ++reg) {
+        uint32_t a_word = 0, b_word = 0;
+        for (uint32_t byte = 0; byte < 4; ++byte) {
+          const uint32_t k = 16 * (reg / 2) + 8 * (lane / 16) + 4 * (reg % 2) + byte;
+          a_word |= (static_cast<uint32_t>(a(coord, k)) & 255) << (8 * byte);
+          b_word |= (static_cast<uint32_t>(b(k, coord)) & 255) << (8 * byte);
+        }
+        cu.write_vgpr(base + reg, lane, a_word);
+        cu.write_vgpr(base + 8 + reg, lane, b_word);
+        cu.write_vgpr(base + 16 + reg, lane,
+                      static_cast<uint32_t>(c(8 * (lane / 16) + reg, coord)));
+      }
+    }
+
+    for (uint8_t clamp : {0, 1}) {
+      SCOPED_TRACE(testing::Message()
+                   << "signs=" << unsigned(signs) << " clamp=" << unsigned(clamp));
+      const auto words = cdna5::build_vop3p(
+          cdna5::kVWmmaI3216x16x64Iu8Vop3p,
+          {.vdst = 24, .clamp = clamp, .src0 = 256, .src1 = 264, .src2 = 272, .neg = signs});
+      std::unique_ptr<Instruction> inst(decode_valid(*decoder, words.data()));
+      ASSERT_NE(inst, nullptr);
+      ASSERT_TRUE(cu.execute_instruction(inst.get(), *wf).succeeded());
+      for (uint32_t row = 0; row < 16; ++row) {
+        for (uint32_t col = 0; col < 16; ++col) {
+          int64_t sum = c(row, col);
+          for (uint32_t k = 0; k < 64; ++k)
+            sum += a(row, k) * b(k, col);
+          if (clamp)
+            sum = std::clamp<int64_t>(sum, INT32_MIN, INT32_MAX);
+          const uint32_t reg = row % 8, lane = 16 * (row / 8) + col;
+          EXPECT_EQ(cu.read_vgpr(base + 24 + reg, lane), static_cast<uint32_t>(sum))
+              << "row=" << row << " col=" << col;
+        }
+      }
+    }
+  }
+}
+
 TEST(Gfx1250ExecutionTest, SwmmacIu8K128MatchesIndependentSparseLayoutOracle) {
   ForceScalarGuard scalar_guard;
   Gfx1250Sim sim;
@@ -5860,12 +6014,17 @@ TEST(Gfx1250ExecutionTest, SwmmacIu8K128SignsAndClamp) {
   auto &cu = *sim.cu();
   const auto base = wf->vgpr_alloc().base;
   auto decoder = Decoder::create(rocjitsu::IsaFamily::Cdna5);
-  for (uint8_t signs : {0, 1, 2}) {
+  for (uint8_t signs : {0, 1, 2, 3}) {
+    const int64_t a = (signs & 1) ? -128 : 128;
+    const int64_t b = (signs & 2) ? -1 : 255;
+    const int32_t accumulator = a * b < 0 ? INT32_MIN + 4 : INT32_MAX - 4;
     for (uint8_t clamp : {0, 1}) {
+      SCOPED_TRACE(testing::Message()
+                   << "signs=" << unsigned(signs) << " clamp=" << unsigned(clamp));
       for (uint32_t lane = 0; lane < 32; ++lane) {
         for (uint32_t reg = 0; reg < 8; ++reg) {
           cu.write_vgpr(base + reg, lane, 0x80808080U);
-          cu.write_vgpr(base + 40 + reg, lane, signs ? 0 : INT32_MAX);
+          cu.write_vgpr(base + 40 + reg, lane, static_cast<uint32_t>(accumulator));
         }
         for (uint32_t reg = 16; reg < 32; ++reg) {
           cu.write_vgpr(base + reg, lane, 0xffffffffU);
@@ -5880,11 +6039,13 @@ TEST(Gfx1250ExecutionTest, SwmmacIu8K128SignsAndClamp) {
       std::unique_ptr<Instruction> inst(decode_valid(*decoder, words.data()));
       ASSERT_NE(inst, nullptr);
       ASSERT_TRUE(cu.execute_instruction(inst.get(), *wf).succeeded());
-      const uint32_t expected = signs == 1   ? uint32_t(-2088960)
-                                : signs == 2 ? uint32_t(-8192)
-                                : clamp      ? uint32_t(INT32_MAX)
-                                             : uint32_t(INT32_MAX) + 2088960U;
-      EXPECT_EQ(cu.read_vgpr(base + 40, 0), expected);
+      const int64_t sum = accumulator + 64 * a * b;
+      const uint32_t expected =
+          static_cast<uint32_t>(clamp ? std::clamp<int64_t>(sum, INT32_MIN, INT32_MAX) : sum);
+      for (uint32_t reg = 0; reg < 8; ++reg)
+        for (uint32_t lane = 0; lane < 32; ++lane)
+          EXPECT_EQ(cu.read_vgpr(base + 40 + reg, lane), expected)
+              << "reg=" << reg << " lane=" << lane;
     }
   }
 }

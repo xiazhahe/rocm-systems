@@ -22,6 +22,10 @@ multiproc:
   Unit_hipGetDeviceProperties_MaskedDevices: *level_default
   Unit_hipIpcEventHandle_Functional: *level_default
   Unit_hipIpcEventHandle_ParameterValidation: *level_default
+  Unit_hipIpcOpenMemHandle_KeepsImporterVmmAccess:
+    <<: *level_default
+    tags: [multigpu]
+    disabled: [amd_wsl]
   Unit_hipIpcMemAccess_Semaphores:
     <<: *level_default
   Unit_hipIpcMemAccess_ParameterValidation:

@@ -24,14 +24,14 @@ util::Result RaceDetector::validate_wave_count(size_t waves, util::DiagnosticEmi
   return util::Result::success();
 }
 
-RaceDetector::RaceDetector(int nWaves, int vgprCount, int sgprCount, Dim3d workgroupId,
+RaceDetector::RaceDetector(int nWaves, Dim3d workgroupId,
                            std::function<void(RaceViolation)> raceHandler,
                            CounterCapacities counterCapacities, size_t ldsSizeBytes)
     : ldsSizeBytes_(ldsSizeBytes), workgroupId(workgroupId), raceHandler(std::move(raceHandler)) {
   assert(nWaves >= 0 && validate_wave_count(static_cast<size_t>(nWaves)).succeeded());
   waveRaceStates.reserve(nWaves);
   for (int i = 0; i < nWaves; ++i) {
-    waveRaceStates.emplace_back(vgprCount, sgprCount, WaveId{i}, this, counterCapacities);
+    waveRaceStates.emplace_back(WaveId{i}, this, counterCapacities);
   }
   acquired_.assign(static_cast<size_t>(nWaves) * clockSize(), 0);
   // Each wave starts in epoch 1, and in handoff epoch 1 of each kind, so 0
@@ -57,17 +57,16 @@ WaveRaceState &RaceDetector::getWaveRaceState(int waveIndex) {
   return waveRaceStates[waveIndex];
 }
 
-EventId RaceDetector::allocateEventId(
-    WaveId waveId, InstructionSnapshot instruction, MemoryEventType type,
-    std::vector<uint32_t> registers, uint64_t execMask, uint8_t byteMask, IntervalSet ldsIntervals,
-    std::span<const amdgpu::MemoryCounterObligation> counterObligations, VgprWriteOrder writeOrder,
-    uint8_t lastRegisterByteMask, LdsAccess ldsAccess) {
+EventId
+RaceDetector::allocateEventId(WaveId waveId, InstructionSnapshot instruction, MemoryEventType type,
+                              IntervalSet ldsIntervals,
+                              std::span<const amdgpu::MemoryCounterObligation> counterObligations,
+                              MemoryOrderClass memoryOrder, LdsAccess ldsAccess) {
   bool hasLds = !ldsIntervals.empty();
   // An event with no counter obligation is complete now, in its wave's
   // current barrier epoch.
-  EventId eid = events_.add(waveId, instruction, type, std::move(registers), execMask, byteMask,
-                            std::move(ldsIntervals), counterObligations, writeOrder,
-                            lastRegisterByteMask, ldsAccess);
+  EventId eid = events_.add(waveId, instruction, type, std::move(ldsIntervals), counterObligations,
+                            memoryOrder, ldsAccess);
   if (hasLds) {
     indexLdsIntervals(eid);
   }
@@ -556,8 +555,7 @@ void RaceDetector::validateRead(int addr, WaveId wave, int lane, int nBytes,
         // Report a byte both accesses touch, not the start of this access.
         if (const auto byte = events_.ldsIntervals(eventId).firstOverlap(addr, addr + nBytes);
             byte && !handedOffTo(wave, eventId)) {
-          raceHandler(
-              {RaceViolation::Space::LDS, *byte, wave.value, lane, false, workgroupId, eventId});
+          raceHandler({*byte, wave.value, lane, false, workgroupId, eventId});
         }
         // Report every conflicting event.
         return false;
@@ -579,8 +577,7 @@ void RaceDetector::validateWrite(int addr, WaveId wave, int lane, int nBytes,
       return false;
     }
     if (const auto byte = source.bytes.firstOverlap(addr, addr + nBytes)) {
-      RaceViolation violation{
-          RaceViolation::Space::LDS, *byte, wave.value, lane, true, workgroupId, source.id};
+      RaceViolation violation{*byte, wave.value, lane, true, workgroupId, source.id};
       (source.barrierArrive ? violation.conflictsWithBarrierArrive
                             : violation.conflictsWithSrc2Read) = true;
       raceHandler(violation);
@@ -596,8 +593,7 @@ void RaceDetector::validateWrite(int addr, WaveId wave, int lane, int nBytes,
         // Report a byte both accesses touch, not the start of this access.
         if (const auto byte = events_.ldsIntervals(eventId).firstOverlap(addr, addr + nBytes);
             byte && !handedOffTo(wave, eventId)) {
-          raceHandler(
-              {RaceViolation::Space::LDS, *byte, wave.value, lane, true, workgroupId, eventId});
+          raceHandler({*byte, wave.value, lane, true, workgroupId, eventId});
         }
         // Report every conflicting event.
         return false;

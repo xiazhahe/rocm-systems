@@ -58,7 +58,7 @@ The first domains are:
 - `graph_update`: graph exec whole-graph update and memcpy, memset, host, child graph, and event node parameter update contracts
 - `graph_exec_lifecycle`: executable graph instantiate-with-flags, upload, and flag query contracts
 - `graph_node_types`: graph node type introspection and dependency edit contracts
-- `graph_child`: child graph node creation, introspection, and embedded execution contracts
+- `graph_child`: child graph node creation, introspection, and embedded execution contracts, plus clone-versus-move ownership contracts covering moved-graph lifetime, rejected-move recovery, and embedded-source move rejection
 - `graph_host`: host graph node callback, parameter, and node-type contracts
 - `graph_mem_nodes`: graph memory allocation/free node and graph memory attribute contracts
 - `graph_generic_node`: unified generic graph node add (including AMD-gated batch and extended batch memcpy nodes), parameter getter, and pre/post-instantiation parameter setter contracts
@@ -116,7 +116,7 @@ The first domains are:
 - `logging`: AMD-gated extended logging enable/disable and parameter-configuration contracts
 - `profiler`: deprecated profiler start/stop accepted-or-unsupported contracts
 - `driver_entry_point`: driver entry-point symbol resolution contracts
-- `ipc`: capability-gated same-process IPC memory and event handle contracts
+- `ipc`: capability-gated same-process IPC memory and event handle contracts, and an AMD-gated memory import across different visible devices
 - `external_resource`: external memory and semaphore import, mapping, destroy, and signal/wait invalid-input rejection contracts
 - `module`: HIPRTC-backed module load, function, global, launch, and function-attribute contracts
 - `module_load_ex`: HIPRTC-backed module load-data-with-options contracts
